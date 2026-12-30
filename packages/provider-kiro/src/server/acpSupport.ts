@@ -34,16 +34,17 @@ const KIRO_ACP_ARGS = ["acp", "--agent-engine=v3", "--auth-method=cli"] as const
  */
 export const KIRO_AUTOPILOT_CONFIG_ID = "autopilot";
 
-/** Kiro's model session option (`configId: "model"` in the V3 migration guide). */
-export const KIRO_MODEL_CONFIG_ID = "model";
-
 /**
  * Kiro's reasoning effort session option (`configId: "effortLevel"` in the V3
  * migration guide). Kiro advertises it only while a model with effort runs.
  */
 export const KIRO_EFFORT_CONFIG_ID = "effortLevel";
 
-export { KIRO_AGENT_CONFIG_ID, KIRO_SUPPORTED_RUNTIME_MODES } from "./constants.ts";
+export {
+  KIRO_AGENT_CONFIG_ID,
+  KIRO_MODEL_CONFIG_ID,
+  KIRO_SUPPORTED_RUNTIME_MODES,
+} from "./constants.ts";
 
 /**
  * Autopilot is on only for an unrestricted Full access thread. An explicit

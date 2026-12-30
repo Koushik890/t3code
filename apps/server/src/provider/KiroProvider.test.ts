@@ -3,14 +3,16 @@ import { assert, describe, it } from "@effect/vitest";
 import { KiroSettings } from "@t3tools/provider-kiro/settings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { checkKiroProviderStatus } from "@t3tools/provider-kiro/testing";
+import { checkKiroProviderStatus, type KiroModelEfforts } from "@t3tools/provider-kiro/testing";
 
 const encoder = new TextEncoder();
 const settings = Schema.decodeSync(KiroSettings)({ enabled: true });
@@ -49,10 +51,13 @@ const decodeRequest = Schema.decodeUnknownSync(
 );
 
 /**
- * A `kiro-cli acp` that answers `initialize` and `_kiro/config/template` and
- * fails anything else, so a probe that opened a session would fail.
+ * A `kiro-cli acp` that answers `initialize`, and `_kiro/config/template` and
+ * `session/new` when scripted; anything else fails.
  */
-const acpProcess = (template: unknown) =>
+const acpProcess = (
+  scripted: { readonly template?: unknown; readonly session?: unknown },
+  onSession: () => void,
+) =>
   Effect.gen(function* () {
     const output = yield* Queue.unbounded<Uint8Array>();
     const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
@@ -62,12 +67,19 @@ const acpProcess = (template: unknown) =>
     );
     const reply = (line: string) => {
       const request = decodeRequest(line);
-      const response =
+      if (request.method === "session/new") onSession();
+      const result =
         request.method === "initialize"
-          ? { result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } }
+          ? { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
           : request.method === "_kiro/config/template"
-            ? { result: template }
-            : { error: { code: -32601, message: `${request.method} is not scripted` } };
+            ? scripted.template
+            : request.method === "session/new"
+              ? scripted.session
+              : undefined;
+      const response =
+        result === undefined
+          ? { error: { code: -32601, message: `${request.method} is not scripted` } }
+          : { result };
       return Queue.offer(
         output,
         encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...response })}\n`),
@@ -98,29 +110,110 @@ const acpProcess = (template: unknown) =>
   });
 
 /** Answers `kiro-cli` invocations by their arguments and records which ran. */
-function kiroCli(outputs: Record<string, CliOutput>, template?: unknown) {
+function kiroCli(
+  outputs: Record<string, CliOutput>,
+  scripted: { readonly template?: unknown; readonly session?: unknown },
+) {
   const invoked: Array<string> = [];
+  /** `KIRO_HOME` of each process that opened a session. */
+  const sessionHomes: Array<string | undefined> = [];
   const spawner = ChildProcessSpawner.make((command) => {
-    const args = ChildProcess.isStandardCommand(command) ? command.args.join(" ") : "";
+    if (!ChildProcess.isStandardCommand(command)) return Effect.die("unexpected pipeline");
+    const args = command.args.join(" ");
     invoked.push(args);
-    return args === KIRO_ACP_ARGS && template !== undefined
-      ? acpProcess(template)
+    return args === KIRO_ACP_ARGS &&
+      (scripted.template !== undefined || scripted.session !== undefined)
+      ? acpProcess(scripted, () => {
+          const home = command.options.env?.KIRO_HOME;
+          sessionHomes.push(typeof home === "string" ? home : undefined);
+        })
       : Effect.succeed(processHandle(outputs[args] ?? { stdout: "", code: 127 }));
   });
-  return { invoked, spawner };
+  return { invoked, sessionHomes, spawner };
 }
 
 const check = (
   outputs: Record<string, CliOutput>,
-  options: { readonly template?: unknown; readonly settings?: KiroSettings } = {},
+  options: {
+    readonly template?: unknown;
+    readonly session?: unknown;
+    readonly settings?: KiroSettings;
+    readonly efforts?: Ref.Ref<KiroModelEfforts>;
+  } = {},
 ) =>
   Effect.gen(function* () {
-    const cli = kiroCli(outputs, options.template);
-    const snapshot = yield* checkKiroProviderStatus(options.settings ?? settings, {}).pipe(
+    const cli = kiroCli(outputs, options);
+    const efforts = options.efforts ?? (yield* Ref.make<KiroModelEfforts>(new Map()));
+    const snapshot = yield* checkKiroProviderStatus(options.settings ?? settings, {}, efforts).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
     );
-    return { snapshot, invoked: cli.invoked };
+    return { snapshot, invoked: cli.invoked, sessionHomes: cli.sessionHomes };
   }).pipe(Effect.provide(NodeServices.layer));
+
+/** The signed-in CLI outputs for an account listing `models`. */
+const signedIn = (models: ReadonlyArray<string>): Record<string, CliOutput> => ({
+  "--version": { stdout: "kiro-cli 3.14.0\n", code: 0 },
+  "whoami --format json": { stdout: '{"accountType":"SocialGitHub"}\n', code: 0 },
+  "chat --list-models --format json": {
+    stdout: JSON.stringify({
+      models: models.map((model_id) => ({ model_id })),
+      default_model: "auto",
+    }),
+    code: 0,
+  },
+});
+
+// The `model` option of Kiro CLI 3.14.0's `session/new` result, trimmed.
+const effortChoice = (value: string, kiro?: Record<string, unknown>) => ({
+  value,
+  name: value,
+  ...(kiro ? { _meta: { kiro } } : {}),
+});
+const KIRO_SESSION = {
+  sessionId: "sess-probe",
+  configOptions: [
+    {
+      type: "select",
+      id: "model",
+      name: "Model",
+      category: "model",
+      currentValue: "auto",
+      options: [
+        effortChoice("auto", { hasEffort: false }),
+        effortChoice("claude-sonnet-5.5", {
+          hasEffort: true,
+          effortLevels: ["low", "medium"],
+          defaultEffortLevel: "low",
+        }),
+        effortChoice("claude-unreleased", {
+          hasEffort: true,
+          effortLevels: ["low", "high"],
+          defaultEffortLevel: "high",
+        }),
+        effortChoice("claude-opus-4.6", { hasEffort: false }),
+        effortChoice("claude-sonnet-5"),
+      ],
+    },
+  ],
+};
+
+/** Each model's reasoning levels and preselected level. */
+const effortsBySlug = (snapshot: {
+  readonly models: Effect.Success<ReturnType<typeof check>>["snapshot"]["models"];
+}) =>
+  Object.fromEntries(
+    snapshot.models.map((model) => {
+      const effort = model.capabilities?.optionDescriptors?.find(
+        (descriptor) => descriptor.id === "reasoningEffort",
+      );
+      return [
+        model.slug,
+        effort?.type === "select"
+          ? [effort.options.map((choice) => choice.id).join(), effort.currentValue]
+          : undefined,
+      ];
+    }),
+  );
 
 describe("KiroProvider", () => {
   // `whoami` outputs recorded from Kiro CLI 2.27.0.
@@ -220,6 +313,57 @@ describe("KiroProvider", () => {
           ["claude-haiku-4.5", ["vibe", "reviewer"]],
           ["my-model", ["vibe", "reviewer"]],
         ],
+      );
+    }),
+  );
+
+  it.effect("takes each model's reasoning levels from Kiro, and the table where it says none", () =>
+    Effect.gen(function* () {
+      const { snapshot, sessionHomes } = yield* check(
+        signedIn([
+          "auto",
+          "claude-sonnet-5.5",
+          "claude-unreleased",
+          "claude-opus-4.6",
+          "claude-sonnet-5",
+        ]),
+        { session: KIRO_SESSION },
+      );
+      assert.deepEqual(effortsBySlug(snapshot), {
+        default: undefined,
+        "claude-sonnet-5.5": ["low,medium", "low"],
+        "claude-unreleased": ["low,high", "high"],
+        "claude-opus-4.6": undefined,
+        "claude-sonnet-5": ["low,medium,high,xhigh,max", "high"],
+      });
+      // The session ran in a throwaway home, away from the user's MCP servers and history.
+      const [home] = sessionHomes;
+      assert.include(home, "t3-kiro-probe-");
+      const fileSystem = yield* FileSystem.FileSystem;
+      assert.isFalse(yield* fileSystem.exists(home!));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("asks Kiro for levels only until it has answered for every listed model", () =>
+    Effect.gen(function* () {
+      const efforts = yield* Ref.make<KiroModelEfforts>(new Map());
+      const models = ["auto", "claude-sonnet-5.5"];
+      const failed = yield* check(signedIn(models), { efforts });
+      const answered = yield* check(signedIn(models), { efforts, session: KIRO_SESSION });
+      const cached = yield* check(signedIn(models), { efforts, session: KIRO_SESSION });
+      const added = yield* check(signedIn([...models, "claude-unreleased"]), {
+        efforts,
+        session: KIRO_SESSION,
+      });
+
+      assert.deepEqual(effortsBySlug(failed.snapshot)["claude-sonnet-5.5"], [
+        "low,medium,high,xhigh,max",
+        "high",
+      ]);
+      assert.deepEqual(effortsBySlug(cached.snapshot)["claude-sonnet-5.5"], ["low,medium", "low"]);
+      assert.deepEqual(
+        [answered, cached, added].map((run) => run.sessionHomes.length),
+        [1, 0, 1],
       );
     }),
   );

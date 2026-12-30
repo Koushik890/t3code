@@ -9,6 +9,9 @@ import { AcpProviderCapabilities } from "@t3tools/provider-acp/server/capabiliti
  */
 export const KIRO_AGENT_CONFIG_ID = "mode";
 
+/** Kiro's model session option (`configId: "model"` in the V3 migration guide). */
+export const KIRO_MODEL_CONFIG_ID = "model";
+
 /**
  * Kiro offers two permission postures, Supervised and Autopilot, which T3's
  * Supervised and Full access select. Any other mode runs Supervised.
